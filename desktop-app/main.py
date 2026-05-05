@@ -479,8 +479,11 @@ def _cdp_ws_call(ws_url: str, method: str, params: dict, timeout: float = 10.0) 
     """
     import websocket  # noqa: PLC0415  (websocket-client package)
 
+    # Chrome 94+ rejects WebSocket connections whose Origin header doesn't match
+    # an allowed value. Setting origin="http://localhost" passes the check
+    # without requiring --remote-allow-origins on the Chrome command line.
     try:
-        ws = websocket.create_connection(ws_url, timeout=timeout)
+        ws = websocket.create_connection(ws_url, timeout=timeout, origin="http://localhost")
     except Exception as exc:
         raise RuntimeError(f"Не удалось подключиться к Chrome WebSocket: {exc}") from exc
 
