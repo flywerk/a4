@@ -463,7 +463,7 @@ def _cdp_http(path: str, port: int = _CDP_PORT) -> object:
     try:
         with urllib.request.urlopen(url, timeout=5) as resp:
             return json.loads(resp.read().decode())
-    except OSError as exc:
+    except Exception as exc:
         raise RuntimeError(
             f"Chrome не отвечает на порту {port}.\n"
             f"Запусти Chrome с флагом: --remote-debugging-port={port}\n"
@@ -472,10 +472,18 @@ def _cdp_http(path: str, port: int = _CDP_PORT) -> object:
 
 
 def _cdp_ws_call(ws_url: str, method: str, params: dict, timeout: float = 10.0) -> dict:
-    """Send one CDP command over a fresh WebSocket connection; return the result dict."""
+    """Send one CDP command over a fresh WebSocket connection; return the result dict.
+
+    All exceptions (network, protocol, timeout) are converted to RuntimeError
+    so callers never see unexpected exception types.
+    """
     import websocket  # noqa: PLC0415  (websocket-client package)
 
-    ws = websocket.create_connection(ws_url, timeout=timeout)
+    try:
+        ws = websocket.create_connection(ws_url, timeout=timeout)
+    except Exception as exc:
+        raise RuntimeError(f"Не удалось подключиться к Chrome WebSocket: {exc}") from exc
+
     try:
         ws.send(json.dumps({"id": 1, "method": method, "params": params}))
         # Drain messages until we get the reply for id=1
@@ -485,10 +493,17 @@ def _cdp_ws_call(ws_url: str, method: str, params: dict, timeout: float = 10.0) 
             msg = json.loads(raw)
             if msg.get("id") == 1:
                 if "error" in msg:
-                    raise RuntimeError(f"CDP error: {msg['error']}")
+                    raise RuntimeError(f"CDP ошибка: {msg['error']}")
                 return msg.get("result", {})
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"Ошибка CDP соединения: {exc}") from exc
     finally:
-        ws.close()
+        try:
+            ws.close()
+        except Exception:
+            pass
 
 
 class ChannelsWorker(QThread):
@@ -523,6 +538,15 @@ class ChannelsWorker(QThread):
         return not self._stop
 
     def run(self) -> None:
+        try:
+            self._run_inner()
+        except Exception as exc:  # noqa: BLE001  — last-resort guard, must never crash QThread
+            import traceback  # noqa: PLC0415
+            self.failed.emit(
+                f"Неожиданная ошибка: {exc}\n\n{traceback.format_exc()}"
+            )
+
+    def _run_inner(self) -> None:
         # ── Countdown ────────────────────────────────────────────────────────
         for s in range(self.delay_sec, 0, -1):
             if self._stop:
@@ -536,11 +560,12 @@ class ChannelsWorker(QThread):
             return
 
         try:
-            import websocket  # noqa: PLC0415  # check early for clear error
+            import websocket  # noqa: PLC0415  # check early for a clear error message
         except ImportError:
             self.failed.emit(
                 "Не найден модуль websocket-client.\n"
-                "Установи его: pip install websocket-client"
+                "Установи его: pip install websocket-client\n"
+                "Или пересобери exe через GitHub Actions."
             )
             return
 
@@ -551,7 +576,6 @@ class ChannelsWorker(QThread):
             self.failed.emit(str(exc))
             return
 
-        # Prefer the tab whose URL contains "maxstat"; fall back to first page tab
         page_tabs = [t for t in tabs if t.get("type") == "page"]
         if not page_tabs:
             self.failed.emit(
@@ -561,11 +585,18 @@ class ChannelsWorker(QThread):
             )
             return
 
+        # Prefer tab whose URL contains "maxstat"; fall back to first page tab
         target_tab = next(
             (t for t in page_tabs if "maxstat" in t.get("url", "")),
             page_tabs[0],
         )
-        tab_ws_url: str = target_tab["webSocketDebuggerUrl"]
+        tab_ws_url: str = target_tab.get("webSocketDebuggerUrl", "")
+        if not tab_ws_url:
+            self.failed.emit(
+                "Chrome не вернул WebSocket URL для вкладки.\n"
+                "Попробуй перезапустить Chrome с флагом --remote-debugging-port=9222."
+            )
+            return
 
         if self._stop:
             return
@@ -578,20 +609,23 @@ class ChannelsWorker(QThread):
                 {"expression": _JS_GET_MAX_LINKS, "returnByValue": True},
             )
         except RuntimeError as exc:
-            self.failed.emit(f"Ошибка выполнения скрипта в Chrome: {exc}")
+            self.failed.emit(f"Ошибка выполнения скрипта в Chrome:\n{exc}")
             return
 
-        raw_value = result.get("result", {}).get("value", "[]")
+        raw_value = result.get("result", {}).get("value") or "[]"
         try:
-            urls: list[str] = json.loads(raw_value or "[]")
+            urls: list[str] = json.loads(raw_value)
+            if not isinstance(urls, list):
+                urls = []
         except Exception:
             urls = []
 
         if not urls:
             self.failed.emit(
                 "На вкладке не найдено ссылок MAX.\n"
-                "Убедись, что страница каталога каналов полностью загружена "
-                "(виден столбец «Ссылка» с надписями MAX)."
+                "Убедись, что страница каталога полностью загружена "
+                "(виден столбец «Ссылка» с надписями MAX).\n"
+                f"Текущая вкладка: {target_tab.get('url', '?')}"
             )
             return
 
@@ -605,8 +639,8 @@ class ChannelsWorker(QThread):
         try:
             version_info: dict = _cdp_http("/json/version")  # type: ignore[assignment]
             browser_ws_url: str = version_info["webSocketDebuggerUrl"]
-        except (RuntimeError, KeyError) as exc:
-            self.failed.emit(f"Не удалось получить browser WebSocket: {exc}")
+        except (RuntimeError, KeyError, TypeError) as exc:
+            self.failed.emit(f"Не удалось получить browser WebSocket:\n{exc}")
             return
 
         # ── Step 4: Open each URL in a new Chrome tab ────────────────────────
@@ -620,7 +654,7 @@ class ChannelsWorker(QThread):
                     {"url": url},
                 )
             except RuntimeError as exc:
-                self.failed.emit(f"Ошибка открытия вкладки {idx + 1}: {exc}")
+                self.failed.emit(f"Ошибка открытия вкладки {idx + 1}:\n{exc}")
                 return
 
             self.progress.emit(idx + 1, total)
